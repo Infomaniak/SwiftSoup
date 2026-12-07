@@ -127,10 +127,12 @@ open class Collector {
         }
         var hasDescendant = Set<ObjectIdentifier>()
         hasDescendant.reserveCapacity(matches.size() * 2)
-        for el in matches.array() {
+        for el in matches.array() where el !== root {
             var parent = el.parent()
             while let current = parent {
-                hasDescendant.insert(ObjectIdentifier(current))
+                // An earlier match already marked every ancestor above this one.
+                // Stop here so overlapping matches visit each ancestor only once.
+                guard hasDescendant.insert(ObjectIdentifier(current)).inserted else { break }
                 if current === root { break }
                 parent = current.parent()
             }
@@ -197,6 +199,7 @@ open class Collector {
     }
 
     private static func seedCandidates(for eval: CombiningEvaluator.And, root: Element) throws -> (Elements, Int?)? {
+        guard eval.supportsIndexedCandidateFiltering else { return nil }
         let evaluators = eval.evaluators
 
         // An index may discharge only a predicate it fully proves. Attribute
