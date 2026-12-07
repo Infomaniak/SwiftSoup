@@ -551,35 +551,39 @@ open class Node: Equatable, Hashable {
     @inline(__always)
     @usableFromInline
     internal func markSourceDirty(force: Bool = false) {
-        if sourceRangeDirty {
-            ownerDocument()?.registerDirtySourceRoot(self)
-            return
-        }
-        if !force, treeBuilder?.isBulkBuilding == true {
-            return
-        }
-        sourceRangeDirty = true
-        ownerDocument()?.registerDirtySourceRoot(self)
-        parentNode?.markSourceDirty(force: force, registerDirtyRoot: false)
+        markSourceDirty(force: force, registerDirtyRoot: true)
     }
 
     @inline(__always)
     @usableFromInline
     internal func markSourceDirty(force: Bool = false, registerDirtyRoot: Bool) {
-        if sourceRangeDirty {
-            if registerDirtyRoot {
-                ownerDocument()?.registerDirtySourceRoot(self)
+        var node: Node? = self
+        var shouldRegisterDirtyRoot = registerDirtyRoot
+        while let current = node {
+            if current.sourceRangeDirty {
+                if shouldRegisterDirtyRoot {
+                    current.ownerDocument()?.registerDirtySourceRoot(current)
+                    shouldRegisterDirtyRoot = false
+                }
+                // Parser-synthesized nodes (e.g. an implied tbody) can be dirty
+                // beneath clean, source-ranged ancestors. Mutations must keep
+                // walking so those ancestors cannot replay stale source bytes.
+                if force || current.treeBuilder?.isBulkBuilding == true {
+                    return
+                }
+                node = current.parentNode
+                continue
             }
-            return
+            if !force, current.treeBuilder?.isBulkBuilding == true {
+                return
+            }
+            current.sourceRangeDirty = true
+            if shouldRegisterDirtyRoot {
+                current.ownerDocument()?.registerDirtySourceRoot(current)
+                shouldRegisterDirtyRoot = false
+            }
+            node = current.parentNode
         }
-        if !force, treeBuilder?.isBulkBuilding == true {
-            return
-        }
-        sourceRangeDirty = true
-        if registerDirtyRoot {
-            ownerDocument()?.registerDirtySourceRoot(self)
-        }
-        parentNode?.markSourceDirty(force: force, registerDirtyRoot: false)
     }
 
     @inline(__always)
@@ -936,6 +940,60 @@ open class Node: Equatable, Hashable {
             msg: "A node cannot contain itself or one of its ancestors.")
     }
 
+    /// Detaches a sibling group after Elements.remove() has ruled out callbacks
+    /// from selected elements, ancestors, selection storage, and cached snapshots.
+    /// Compacts once for monotonic sibling order; otherwise preserves remove() order.
+    internal func removeChildren(_ nodes: ArraySlice<Element>) throws {
+        var removed = Set<ObjectIdentifier>()
+        var firstIndex = childNodes.count
+        var previousIndex: Int?
+        var ascending = true
+        var descending = true
+        for node in nodes where node.parentNode === self {
+            guard removed.insert(ObjectIdentifier(node)).inserted else { continue }
+            if let previousIndex {
+                ascending = ascending && previousIndex < node.siblingIndex
+                descending = descending && previousIndex > node.siblingIndex
+            }
+            previousIndex = node.siblingIndex
+            firstIndex = min(firstIndex, node.siblingIndex)
+        }
+        guard !removed.isEmpty else { return }
+        // Detached nodes retain the index they had when remove() ran. A
+        // shuffled selection requires sequential removal to preserve those
+        // public values; ordinary selector results stay on the linear path.
+        if !ascending && !descending {
+            for node in nodes { try node.remove() }
+            return
+        }
+        var removedCount = 0
+        for node in nodes where node.parentNode === self {
+            if ascending { node.siblingIndex -= removedCount }
+            node.parentNode = nil
+            removedCount += 1
+        }
+        // The prefix is unchanged. In particular, removing a few tail nodes
+        // must not scan a potentially large list of preceding siblings.
+        var destination = firstIndex
+        for index in firstIndex..<childNodes.count {
+            let child = childNodes[index]
+            if !removed.contains(ObjectIdentifier(child)) {
+                childNodes[destination] = child
+                destination += 1
+            }
+        }
+        childNodes.removeSubrange(destination..<childNodes.count)
+        reindexChildren(firstIndex)
+        markSourceDirty()
+        if let element = self as? Element {
+            element.markQueryIndexesDirty()
+        }
+        // Preserve the public token produced by sequential removal, including
+        // after a subtree becomes its own root, with only one ancestor walk.
+        let root = textMutationRoot()
+        root.textMutationVersion &+= removedCount
+    }
+
     @usableFromInline
     internal func reindexChildren(_ start: Int) {
         for (index, node) in childNodes[start...].enumerated() {
@@ -1104,23 +1162,15 @@ open class Node: Equatable, Hashable {
               let range = sourceRange,
               range.isValid,
               let doc = ownerDocument(),
-              let source = sourceBuffer?.bytes ?? doc.sourceBuffer?.bytes
+              let source = sourceBuffer ?? doc.sourceBuffer
         else {
             return nil
         }
-        let syntax = out.syntax()
-        if syntax == .xml && !doc.parsedAsXml {
+        if !out.canReuseSource(parsedAsXml: source.parsedAsXml)
+            || range.end > source.bytes.count {
             return nil
         }
-        if syntax == .html || syntax == .xml {
-            // ok
-        } else {
-            return nil
-        }
-        if range.end > source.count {
-            return nil
-        }
-        return source[range.start..<range.end]
+        return source.bytes[range.start..<range.end]
     }
 
     @inline(__always)
@@ -1136,19 +1186,48 @@ open class Node: Equatable, Hashable {
         return source[range.start..<range.end]
     }
 
+    private struct SerializationFrame {
+        let node: Node
+        let children: [Node]
+        var nextChild: Int
+    }
+
     @inline(__always)
     internal func outerHtmlFast(_ accum: StringBuilder, _ depth: Int, _ out: OutputSettings, allowRawSource: Bool) throws {
-        if let raw = rawSourceSlice(out, allowRawSource: allowRawSource) {
-            accum.append(raw)
-            return
-        }
-        try outerHtmlHead(accum, depth, out)
-        if !childNodes.isEmpty {
-            for child in childNodes {
-                try child.outerHtmlFast(accum, depth + 1, out, allowRawSource: allowRawSource)
+        // Keep continuations on the heap rather than recursing once per DOM level.
+        // Snapshot each parent's children after its head callback, just as the
+        // recursive for-in traversal did. Each frame represents one active ancestor,
+        // so its stack position determines depth without storing it separately.
+        var frames: [SerializationFrame] = []
+        var current: Node? = self
+        while let node = current {
+            let nodeDepth = depth + frames.count
+            if let raw = node.rawSourceSlice(out, allowRawSource: allowRawSource) {
+                accum.append(raw)
+            } else {
+                try node.outerHtmlHead(accum, nodeDepth, out)
+                let children = node.childNodes
+                if let first = children.first {
+                    frames.append(SerializationFrame(
+                        node: node, children: children, nextChild: 1
+                    ))
+                    current = first
+                    continue
+                }
+                try node.outerHtmlTail(accum, nodeDepth, out)
+            }
+
+            current = nil
+            while let frame = frames.last {
+                if frame.nextChild < frame.children.count {
+                    current = frame.children[frame.nextChild]
+                    frames[frames.count - 1].nextChild += 1
+                    break
+                }
+                frames.removeLast()
+                try frame.node.outerHtmlTail(accum, depth + frames.count, out)
             }
         }
-        try outerHtmlTail(accum, depth, out)
     }
 
     @inline(__always)
@@ -1157,13 +1236,7 @@ open class Node: Equatable, Hashable {
         _ depth: Int,
         _ out: OutputSettings
     ) throws {
-        try outerHtmlHead(accum, depth, out)
-        if !childNodes.isEmpty {
-            for child in childNodes {
-                try child.outerHtmlFastWithoutSourceReuse(accum, depth + 1, out)
-            }
-        }
-        try outerHtmlTail(accum, depth, out)
+        try outerHtmlFast(accum, depth, out, allowRawSource: false)
     }
     
     /**
@@ -1246,6 +1319,10 @@ open class Node: Equatable, Hashable {
         // BFS clone using index-based queue, preserving original nodes to avoid extra array copies.
         var queue: [(Node, Node)] = [(self, thisClone)]
         queue.reserveCapacity(8)
+        var formCopies: [(FormElement, FormElement)] = []
+        if let form = self as? FormElement, let formClone = thisClone as? FormElement {
+            formCopies.append((form, formClone))
+        }
         var idx = 0
         while idx < queue.count {
             let (originalParent, cloneParent) = queue[idx]
@@ -1258,6 +1335,9 @@ open class Node: Equatable, Hashable {
                 for child in originalChildren {
                     let childClone = child.copyForDeepClone(parent: cloneParent)
                     newChildren.append(childClone)
+                    if let form = child as? FormElement, let formClone = childClone as? FormElement {
+                        formCopies.append((form, formClone))
+                    }
                     if child.hasChildNodes() {
                         queue.append((child, childClone))
                     }
@@ -1268,6 +1348,9 @@ open class Node: Equatable, Hashable {
             }
         }
         
+        if !formCopies.isEmpty {
+            FormElement.rebindClonedControlAssociations(formCopies, clonedParents: queue)
+        }
         return thisClone
     }
     
